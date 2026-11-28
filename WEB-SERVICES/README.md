@@ -1,6 +1,6 @@
-# Java Web Services — XML, WSDL, SOAP and JAX-WS
+# Java Web Services — XML, WSDL, SOAP, JAX-WS and Spring-WS
 
-A practical, contract-first reference for developers working with legacy and modern Java SOAP integrations. The examples use a fictional banking balance enquiry and run locally. This document covers the standalone Java foundation; Spring Web Services is a subsequent topic.
+A practical, contract-first reference for developers working with legacy and modern Java SOAP integrations. The examples use a fictional banking balance enquiry and run locally. This reference covers the completed basic track: standalone JAX-WS and Spring Boot Spring-WS providers and independent consumers, runtime validation, interoperability and self-assessment.
 
 ## 1. Technology overview
 
@@ -565,7 +565,7 @@ Avoid retrying unchanged invalid requests or wrong endpoint configurations. Temp
 - Avoid logging sensitive identifiers, credentials, payment data or complete request/response bodies. Sanitize fault messages exposed to consumers.
 - Version contract artifacts, preserve compatibility and avoid unmanaged WSDL/XSD drift.
 - Standalone JDK HTTP server and synthetic balance are learning choices, not a production banking architecture.
-- Next track: Spring Boot + Spring Web Services (Spring-WS), JAXB generation, `@Endpoint`, SOAP servlet, WSDL publication, validation interceptors, `WebServiceTemplate`, and interoperability with JAX-WS. These are planned topics, not completed labs in this document.
+- The completed Spring-WS track is documented in sections 15–23. Intermediate and advanced topics remain outside the basic lab.
 
 ## 14. Git hygiene
 
@@ -590,3 +590,1428 @@ Review staged changes with `git diff --cached` before pushing to a public reposi
 - [Eclipse Metro JAX-WS](https://github.com/eclipse-ee4j/metro-jax-ws)
 - [Jakarta XML Binding](https://jakarta.ee/specifications/xml-binding/)
 - [Spring Web Services](https://spring.io/projects/spring-ws)
+
+---
+
+## 15. Spring-WS architecture (B5.1)
+
+Spring Web Services (Spring-WS) is a separate programming model, not a JAX-WS implementation. Metro implements Jakarta XML Web Services; Spring-WS dispatches XML messages to Spring-managed endpoints. Both can use JAXB and SAAJ. Spring Boot can also host JAX-WS implementations; adopting Boot does not require switching SOAP frameworks.
+
+| Responsibility | JAX-WS / Metro in this lab | Spring-WS in this lab | Spring MVC analogy |
+|---|---|---|---|
+| Code generation | wsimport, WSDL + XSD | XJC, XSD | OpenAPI tooling (optional) |
+| Endpoint | `@WebService`, generated SEI | `@Endpoint` | `@RestController` |
+| Operation mapping | WSDL/`@WebMethod` metadata | `@PayloadRoot` | `@PostMapping` |
+| Request mapping | `@WebParam` | `@RequestPayload` | `@RequestBody` |
+| Response mapping | `@WebResult` | `@ResponsePayload` | `@ResponseBody` |
+| HTTP infrastructure | JDK HTTP server | Embedded Tomcat | Embedded Tomcat |
+| Dispatcher | Metro runtime | `MessageDispatcherServlet` / `MessageDispatcher` | `DispatcherServlet` |
+| Runtime schema validation | `SchemaValidationFeature` | `PayloadValidatingInterceptor` | Bean Validation (different mechanism) |
+| Client | Generated dynamic proxy | `WebServiceTemplate` | `RestClient` / `WebClient` |
+| Address override | `BindingProvider` | URI argument | URI argument |
+| Fault exception | `SOAPFaultException` | `SoapFaultClientException` | HTTP client exceptions |
+
+The comparisons are functional analogies, not identical APIs. `@PayloadRoot` identifies a request by the QName of its SOAP body payload, e.g. `{http://example.com/banking}getAccountBalanceRequest`. Prefix changes do not change this identity. SOAPAction-based mapping is another option. Multiple operations can share one URL.
+
+```mermaid
+flowchart TD
+    H[HTTP request] --> T[Tomcat]
+    T --> F[Optional servlet filters]
+    F --> S[MessageDispatcherServlet]
+    S --> M[Endpoint mapping by payload QName]
+    M --> V[Optional PayloadValidatingInterceptor]
+    V -->|Valid| U[JAXB unmarshalling]
+    V -->|Invalid| X[SOAP Client Fault]
+    U --> E[BankingEndpoint]
+    E --> R[JAXB marshalling]
+    R --> O[SOAP response]
+```
+
+A servlet mapping selects the servlet by URL; an endpoint mapping selects the business method by message metadata. REST and SOAP can coexist on the same Tomcat instance with separate servlet mappings and a shared business layer.
+
+## 16. Spring Boot provider setup (B5.2–B5.3)
+
+Lab versions verified in the actual runs: Java 25.0.1, Spring Boot 4.1.1, Spring Framework 7.0.9, Spring-WS 5.0.2, Tomcat 11.0.24, JAXB runtime/XJC 4.0.9, JAXB API 4.0.5, SAAJ implementation 3.0.6, SOAP API 3.0.2. These are reproducibility pins, not a latest-version or security guarantee.
+
+Create a sibling project `banking-soap-spring-ws`. Copy the original banking XSD and WSDL from section 3–4 into `src/main/resources/wsdl/`. Use the final WSDL filename `banking-service.wsdl` and update only its `soap:address` to `http://localhost:8081/ws`. Keep the XSD filename `banking.xsd` and relative import unchanged.
+
+```text
+banking-soap-spring-ws/
+  pom.xml
+  src/main/java/com/example/banking/springws/BankingSoapApplication.java
+  src/main/java/com/example/banking/springws/BankingEndpoint.java
+  src/main/java/com/example/banking/springws/WebServiceConfig.java
+  src/main/resources/application.properties
+  src/main/resources/wsdl/banking-service.wsdl
+  src/main/resources/wsdl/banking.xsd
+```
+
+Complete provider POM (final configuration):
+
+```xml
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.1.1</version>
+        <relativePath/>
+    </parent>
+    <groupId>com.example.banking</groupId>
+    <artifactId>banking-soap-spring-ws</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <properties><java.version>25</java.version></properties>
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webservices</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.glassfish.jaxb</groupId>
+            <artifactId>jaxb-runtime</artifactId>
+        </dependency>
+    </dependencies>
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>jaxb2-maven-plugin</artifactId>
+                <version>4.2.0</version>
+                <executions>
+                    <execution>
+                        <id>generate-banking-dtos</id>
+                        <phase>generate-sources</phase>
+                        <goals><goal>xjc</goal></goals>
+                        <configuration>
+                            <sources>
+                                <source>${project.basedir}/src/main/resources/wsdl/banking.xsd</source>
+                            </sources>
+                            <packageName>com.example.banking.springws.generated</packageName>
+                            <outputDirectory>${project.build.directory}/generated-sources/jaxb</outputDirectory>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+```
+
+Spring Boot 4's starter used here is `spring-boot-starter-webservices` (older tutorials use `spring-boot-starter-web-services`). The parent manages application dependency versions. The starter pulls in MVC/Tomcat, Spring-WS, Spring OXM, SAAJ and Jakarta APIs. Presence of `jakarta.xml.ws-api` does not imply Metro is used; presence of Jackson does not mean SOAP uses JSON. `jaxb-runtime` is explicitly added for object/XML conversion.
+
+```bash
+mvn dependency:tree
+mvn clean generate-sources
+ls target/generated-sources/jaxb/com/example/banking/springws/generated/
+mvn compile
+ls target/classes/com/example/banking/springws/generated/
+```
+
+Expected four generated Java files: `GetAccountBalanceRequest`, `GetAccountBalanceResponse`, `ObjectFactory`, `package-info`. No generated SEI or service factory. XJC (XML Schema to Java Compiler) runs at build time, javac compiles the output, and JAXB runtime performs object/XML conversion. The plugin registers the additional source root; do not copy generated files to `src/main/java` or manually edit them. Plugin dependencies live in a build-time classloader realm and do not normally appear in the application dependency tree.
+
+Representative generated request metadata:
+
+```java
+@XmlAccessorType(XmlAccessType.FIELD)
+@XmlType(name = "", propOrder = {"accountNumber"})
+@XmlRootElement(name = "getAccountBalanceRequest")
+public class GetAccountBalanceRequest {
+    @XmlElement(required = true)
+    protected String accountNumber;
+    public String getAccountNumber() { return accountNumber; }
+    public void setAccountNumber(String value) { this.accountNumber = value; }
+}
+```
+
+`@XmlType(name="")` represents an anonymous type, `propOrder` controls XML ordering, and field access tells JAXB to bind fields. The setter does not enforce the six-digit pattern; even `@XmlElement(required=true)` is not a complete runtime validator.
+
+`package-info.java` preserves the XSD namespace:
+
+```java
+@jakarta.xml.bind.annotation.XmlSchema(
+    namespace = "http://example.com/banking",
+    elementFormDefault = jakarta.xml.bind.annotation.XmlNsForm.QUALIFIED)
+package com.example.banking.springws.generated;
+```
+
+Optional `.xjb` binding files customize Java generation (names, types, naming conflicts) without changing the XML contract. The informational missing `src/main/xjb` message is harmless here. The plugin skips generation when schema/binding inputs have not changed; `mvn compile` already traverses `generate-sources`. `mvn clean compile` regenerates from scratch.
+
+## 17. Provider implementation (B5.4)
+
+`BankingSoapApplication.java`:
+
+```java
+package com.example.banking.springws;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BankingSoapApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(BankingSoapApplication.class, args);
+    }
+}
+```
+
+`BankingEndpoint.java`:
+
+```java
+package com.example.banking.springws;
+import com.example.banking.springws.generated.GetAccountBalanceRequest;
+import com.example.banking.springws.generated.GetAccountBalanceResponse;
+import org.springframework.ws.server.endpoint.annotation.Endpoint;
+import org.springframework.ws.server.endpoint.annotation.PayloadRoot;
+import org.springframework.ws.server.endpoint.annotation.RequestPayload;
+import org.springframework.ws.server.endpoint.annotation.ResponsePayload;
+import java.math.BigDecimal;
+
+@Endpoint
+public class BankingEndpoint {
+    private static final String NAMESPACE_URI = "http://example.com/banking";
+
+    @PayloadRoot(namespace = NAMESPACE_URI, localPart = "getAccountBalanceRequest")
+    @ResponsePayload
+    public GetAccountBalanceResponse getAccountBalance(
+            @RequestPayload GetAccountBalanceRequest request) {
+        System.out.println("Received account number: " + request.getAccountNumber());
+        GetAccountBalanceResponse response = new GetAccountBalanceResponse();
+        response.setBalance(new BigDecimal("5000.00"));
+        response.setCurrency("INR");
+        return response;
+    }
+}
+```
+
+`@Endpoint` is discovered through component scanning; `@PayloadRoot` selects the method by namespace URI and local name; request/response payload annotations enable XML binding via the framework. No generated service interface or `Endpoint.publish()` is required. Account logging and hardcoded balances are lab-only choices.
+
+## 18. Servlet mapping, static WSDL and testing (B5.5–B5.6)
+
+`application.properties`:
+
+```properties
+spring.application.name=banking-soap-spring-ws
+server.port=8081
+spring.webservices.path=/ws
+spring.webservices.wsdl-locations=classpath:/wsdl
+```
+
+Boot auto-configures the SOAP servlet and discovers WSDL/XSD definitions. Static WSDL uses `SimpleWsdl11Definition`; dynamic WSDL can be generated using `DefaultWsdl11Definition` and naming conventions. The lab intentionally uses a static contract for compatibility. The service address is hardcoded locally; environment-aware WSDL address transformation is a separate production concern.
+
+**Actual startup failure and fix:** `banking.wsdl` and `banking.xsd` both derived a bean named `banking`, causing `BeanDefinitionOverrideException`. Rename only the WSDL to `banking-service.wsdl`, leaving the schema import and XJC configuration intact. Do not enable bean overriding: it can hide the collision. Clean old copied resources before restart.
+
+```bash
+# Only if the old filename still exists:
+mv src/main/resources/wsdl/banking.wsdl src/main/resources/wsdl/banking-service.wsdl
+mvn clean compile
+ls target/classes/wsdl/
+lsof -nP -iTCP:8081 -sTCP:LISTEN
+mvn spring-boot:run
+```
+
+`lsof` lists open files/sockets; `-nP` avoids hostname/service-name resolution, `-iTCP:8081` selects TCP port 8081, and `-sTCP:LISTEN` selects listening sockets. Investigate conflicts before stopping processes. Keep the server terminal open; use another terminal for requests.
+
+| Resource | Metro | Spring-WS |
+|---|---|---|
+| SOAP invocation | `http://localhost:8080/ws` | `http://localhost:8081/ws` |
+| WSDL | `/ws?wsdl` | `/ws/banking-service.wsdl` |
+| XSD | `/ws?xsd=1` | `/ws/banking.xsd` |
+
+```bash
+curl -i --max-time 10 http://localhost:8081/ws/banking-service.wsdl
+curl -i --max-time 10 http://localhost:8081/ws/banking.xsd
+# From the directory containing balance-request.xml:
+curl -i --max-time 10 -X POST \
+  -H 'Content-Type: text/xml; charset=utf-8' \
+  -H 'SOAPAction: "getAccountBalance"' \
+  --data-binary @balance-request.xml http://localhost:8081/ws
+```
+
+Verified HTTP 200 for both contract documents and SOAP request. Relative `schemaLocation="banking.xsd"` resolves alongside the WSDL. Response payload contains `5000.00` and `INR`; generated prefixes such as `ns2` are equivalent to a default namespace with the same URI. An empty response SOAPAction is not a failure; SOAPAction is primarily a request header. The current endpoint maps by payload root.
+
+The startup logs showed lazy `MessageDispatcherServlet` initialization on the first WSDL GET, SAAJ message factory using SOAP 1.1, and Tomcat request-worker threads (`nio-8081-exec-1`) distinct from `main`. The log label “SAAJ 1.3” describes API-level factory support, not the installed implementation version. WS-Addressing endpoint mapping support was also initialized, but WS-Addressing was not exercised. Boot's `spring-boot:run` launches a separate process; our earlier Metro `exec:java` classloader failure did not recur.
+
+SoapUI may import the new WSDL URL, but this repeat GUI test was intentionally skipped in the Spring-WS lab (the earlier Metro SoapUI test succeeded).
+
+Existing independent JAX-WS consumer, unchanged code:
+
+```bash
+# From banking-soap-client (already compiled, classpath.txt generated):
+java -Dbanking.endpoint=http://localhost:8081/ws \
+  -cp "target/classes:$(cat classpath.txt)" com.example.consumer.BankingClient
+```
+
+Verified balance 5000.00 INR. Different Java packages and frameworks share a wire contract, not implementation classes.
+
+## 19. Runtime XSD validation (B5.7)
+
+First run the invalid request with `ABC101` before adding `WebServiceConfig`: it was accepted with HTTP 200. Then stop the server and add:
+
+```java
+package com.example.banking.springws;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.ws.config.annotation.WsConfigurer;
+import org.springframework.ws.server.EndpointInterceptor;
+import org.springframework.ws.soap.server.endpoint.interceptor.PayloadValidatingInterceptor;
+import java.util.List;
+
+@Configuration
+public class WebServiceConfig implements WsConfigurer {
+    @Bean
+    public PayloadValidatingInterceptor validatingInterceptor() {
+        PayloadValidatingInterceptor interceptor = new PayloadValidatingInterceptor();
+        interceptor.setSchema(new ClassPathResource("wsdl/banking.xsd"));
+        interceptor.setValidateRequest(true);
+        interceptor.setValidateResponse(false);
+        return interceptor;
+    }
+
+    @Override
+    public void addInterceptors(List<EndpointInterceptor> interceptors) {
+        interceptors.add(validatingInterceptor());
+    }
+}
+```
+
+Keep Boot auto-configuration; no `@EnableWs` or manual servlet registration is needed for this lab. `WsConfigurer` customizes Spring-WS, analogous to `WebMvcConfigurer` for MVC. The bean must be registered in the execution chain. Schema comes from the classpath, not an HTTP fetch. This is a global interceptor for the single contract; larger services may need selective interception. Outbound validation remains disabled.
+
+```bash
+mvn compile
+mvn spring-boot:run
+# From the directory with SOAP XML files, in another terminal:
+curl -i --max-time 10 -X POST \
+  -H 'Content-Type: text/xml; charset=utf-8' \
+  -H 'SOAPAction: "getAccountBalance"' \
+  --data-binary @balance-request-invalid.xml http://localhost:8081/ws
+curl -i --max-time 10 -X POST \
+  -H 'Content-Type: text/xml; charset=utf-8' \
+  -H 'SOAPAction: "getAccountBalance"' \
+  --data-binary @balance-request.xml http://localhost:8081/ws
+```
+
+| Actual experiment | Result | Business method |
+|---|---|---|
+| Invalid ABC101 before validation | HTTP 200 | Accepted |
+| Invalid ABC101 after validation | HTTP 500, SOAP Client Fault | Not executed |
+| Valid 000101 after validation | HTTP 200, 5000.00 INR | Executed |
+
+Fault excerpt (details shortened):
+
+```xml
+<SOAP-ENV:Fault xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/">
+    <faultcode>SOAP-ENV:Client</faultcode>
+    <faultstring xml:lang="en">Validation error</faultstring>
+    <detail>
+        <spring-ws:ValidationError xmlns:spring-ws="http://springframework.org/spring-ws">
+            cvc-pattern-valid: Value 'ABC101' is not facet-valid with respect to pattern '[0-9]{6}'.
+        </spring-ws:ValidationError>
+    </detail>
+</SOAP-ENV:Fault>
+```
+
+The actual fault also contained `cvc-type.3.1.3` (invalid element value). Server logs confirmed schema initialization and rejection; only the valid account reached the endpoint after enabling validation. HTTP 500 here is a SOAP 1.1 fault, not evidence of a server crash. Do not blindly retry a Client fault.
+
+| Servlet filter | Spring-WS endpoint interceptor |
+|---|---|
+| `jakarta.servlet.Filter` | `EndpointInterceptor` |
+| Around servlet processing | Around mapped endpoint processing |
+| HTTP request/response | Web-service message context |
+| Headers, authentication, request filtering | SOAP validation, headers, auditing |
+
+Validation and authorization are independent: six digits do not prove ownership. Schema validation is not a general defense against SQL injection or XXE. Detailed faults and logging may expose data (CWE-209, CWE-532); improper input validation is CWE-20. These categories are recognition aids, not automatic findings without context. Test rejection and legitimate functionality after every remediation.
+
+## 20. Independent Spring-WS consumer (B5.8)
+
+Create sibling project `banking-soap-spring-client`. Copy the provider POM from section 16 and change project `groupId` to `com.example.consumer`, `artifactId` to `banking-soap-spring-client` and XJC `packageName` to `com.example.consumer.springws.generated`. Copy only `banking.xsd` to `src/main/resources/wsdl/`. No runtime WSDL is required in this client because the endpoint URI, JAXB model and SOAPAction are explicitly configured. The contract still matters, even when the WSDL is not loaded programmatically.
+
+```text
+banking-soap-spring-client/
+  pom.xml
+  src/main/java/com/example/consumer/springws/BankingClientApplication.java
+  src/main/java/com/example/consumer/springws/BankingClient.java
+  src/main/java/com/example/consumer/springws/SoapClientConfig.java
+  src/main/resources/application.properties
+  src/main/resources/wsdl/banking.xsd
+```
+
+`application.properties`:
+
+```properties
+spring.application.name=banking-soap-spring-client
+spring.main.web-application-type=none
+banking.endpoint=http://localhost:8081/ws
+banking.account=000101
+```
+
+The `none` application type retains Spring configuration and dependency injection without starting Tomcat. Other application types are `servlet` and `reactive`. The reused starter is convenient but not a minimal client dependency set.
+
+`SoapClientConfig.java`:
+
+```java
+package com.example.consumer.springws;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.oxm.jaxb.Jaxb2Marshaller;
+import org.springframework.ws.client.core.WebServiceTemplate;
+
+@Configuration
+public class SoapClientConfig {
+    @Bean
+    public Jaxb2Marshaller jaxb2Marshaller() {
+        Jaxb2Marshaller marshaller = new Jaxb2Marshaller();
+        marshaller.setContextPath("com.example.consumer.springws.generated");
+        return marshaller;
+    }
+
+    @Bean
+    public WebServiceTemplate webServiceTemplate(Jaxb2Marshaller marshaller) {
+        WebServiceTemplate template = new WebServiceTemplate();
+        template.setMarshaller(marshaller);
+        template.setUnmarshaller(marshaller);
+        return template;
+    }
+}
+```
+
+The JAXB context path is a Java package containing binding metadata, not an XML namespace or endpoint URL. `Jaxb2Marshaller` implements both conversion directions. `WebServiceTemplate` is the SOAP client abstraction; it handles sending/receiving messages and delegates object/XML binding. It is conceptually similar to `RestTemplate`, not an interchangeable API.
+
+`BankingClient.java`:
+
+```java
+package com.example.consumer.springws;
+import com.example.consumer.springws.generated.GetAccountBalanceRequest;
+import com.example.consumer.springws.generated.GetAccountBalanceResponse;
+import org.springframework.stereotype.Service;
+import org.springframework.ws.client.core.WebServiceTemplate;
+import org.springframework.ws.soap.client.core.SoapActionCallback;
+
+@Service
+public class BankingClient {
+    private final WebServiceTemplate webServiceTemplate;
+
+    public BankingClient(WebServiceTemplate webServiceTemplate) {
+        this.webServiceTemplate = webServiceTemplate;
+    }
+
+    public GetAccountBalanceResponse getAccountBalance(String endpointUrl, String accountNumber) {
+        GetAccountBalanceRequest request = new GetAccountBalanceRequest();
+        request.setAccountNumber(accountNumber);
+        return (GetAccountBalanceResponse) webServiceTemplate.marshalSendAndReceive(
+                endpointUrl, request, new SoapActionCallback("getAccountBalance"));
+    }
+}
+```
+
+The callback sets the SOAPAction from the original WSDL. Spring-WS maps by payload root here, but explicit action preserves compatibility with the Metro provider. Unlike a generated SEI proxy, the application supplies the endpoint and message directly.
+
+`BankingClientApplication.java`:
+
+```java
+package com.example.consumer.springws;
+import com.example.consumer.springws.generated.GetAccountBalanceResponse;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.CommandLineRunner;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.context.annotation.Bean;
+import org.springframework.ws.client.WebServiceClientException;
+import org.springframework.ws.soap.client.SoapFaultClientException;
+
+@SpringBootApplication
+public class BankingClientApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(BankingClientApplication.class, args).close();
+    }
+
+    @Bean
+    public CommandLineRunner runner(BankingClient client,
+            @Value("${banking.endpoint}") String endpoint,
+            @Value("${banking.account}") String accountNumber) {
+        return args -> {
+            System.out.println("Endpoint: " + endpoint);
+            System.out.println("Account number: " + accountNumber);
+            try {
+                GetAccountBalanceResponse response = client.getAccountBalance(endpoint, accountNumber);
+                System.out.println("Balance: " + response.getBalance());
+                System.out.println("Currency: " + response.getCurrency());
+            } catch (SoapFaultClientException e) {
+                System.err.println("SOAP Fault received");
+                System.err.println("Fault code: " + e.getFaultCode());
+                System.err.println("Fault description: " + e.getFaultStringOrReason());
+            } catch (WebServiceClientException e) {
+                System.err.println("Web service failure");
+                System.err.println("Error: " + e.getMessage());
+            }
+        };
+    }
+}
+```
+
+`CommandLineRunner` executes after context initialization, before `SpringApplication.run()` returns. The context is then closed. SOAP faults are handled separately from general client failures. Some errors (e.g. object/XML conversion errors) may require additional exception handling in production. A caught fault does not automatically set a nonzero process exit code.
+
+## 21. Cross-framework interoperability (B5.9)
+
+Start both providers in separate terminals. Spring-WS uses `mvn spring-boot:run`; Metro uses the direct JVM command from section 7 with its runtime classpath generated. If either port is busy, inspect it before stopping any process. From `banking-soap-spring-client`:
+
+```bash
+mvn clean generate-sources
+mvn compile
+# A: Spring-WS consumer -> Spring-WS provider
+mvn spring-boot:run
+# B: Spring-WS consumer -> Metro provider
+mvn spring-boot:run \
+  -Dspring-boot.run.arguments="--banking.endpoint=http://localhost:8080/ws"
+# C: invalid request -> Spring-WS provider
+mvn spring-boot:run \
+  -Dspring-boot.run.arguments="--banking.endpoint=http://localhost:8081/ws --banking.account=ABC101"
+```
+
+`-Dspring-boot.run.arguments` passes application arguments via the Maven plugin. `--banking.endpoint` and `--banking.account` override application properties. Verified A and B both return `5000.00 INR`. Verified C returns:
+
+```text
+SOAP Fault received
+Fault code: {http://schemas.xmlsoap.org/soap/envelope/}Client
+Fault description: Validation error
+BUILD SUCCESS
+```
+
+The braces notation is Java QName representation: namespace URI + local name. Maven success reflects normal client process completion, not successful business invocation. No Tomcat started in the consumer.
+
+```mermaid
+flowchart LR
+    JC[JAX-WS consumer] -->|SOAP| JP[Metro provider :8080]
+    JC -->|SOAP| SP[Spring-WS provider :8081]
+    SC[Spring-WS consumer] -->|SOAP| JP
+    SC -->|SOAP| SP
+```
+
+| Consumer / provider | Metro | Spring-WS |
+|---|---|---|
+| JAX-WS generated proxy | Verified | Verified |
+| Spring-WS WebServiceTemplate | Verified | Verified |
+
+All four combinations succeeded in the local lab, with independent Java packages and no provider source dependency. This verifies the example operation, not every possible SOAP contract or security policy. Stop both providers with Ctrl+C when finished; inspect ports with `lsof` if necessary.
+
+## 22. Final architectural revision (B5.10)
+
+- WSDL mental model: data types -> messages -> abstract operations -> concrete binding -> endpoint address.
+- XML represents data; XSD constrains it; WSDL describes service contracts; SOAP defines message processing; HTTP transports the message. These are conceptual responsibilities, not strict network layers.
+- Build time: schema/WSDL -> wsimport or XJC -> generated sources -> javac -> bytecode. Runtime: Java object -> JAXB -> SOAP message -> HTTP -> dispatch -> validation -> binding -> business logic -> response.
+- `targetNamespace`, Java package, QName, WSDL URL and invocation URL are distinct concepts.
+- Contract-first development facilitates migration: preserve external operation names, message structures, namespace URIs, bindings, actions, faults and required behavior; change implementation behind the contract.
+- Servlet mappings route HTTP traffic; endpoint mappings route SOAP messages. Lazy servlet initialization is not the same as Spring application-context initialization.
+- Schema validation, secure XML parsing, business validation, authentication and authorization are separate controls.
+- Treat errors by layer: build, application context, server socket, HTTP transport, SOAP fault, business response. A successful compile is not proof of runtime behavior.
+
+## 23. Self-assessment — MCQs with answers
+
+Answer each question before opening its solution. GitHub renders the `<details>` sections as collapsible answers. The Spring-WS architecture, XJC and final assessment questions are retained from the lessons; earlier foundational topics and scenario questions are included as additional revision. Some choices are lightly reworded for offline readability.
+
+
+### A. XML, XSD, WSDL and SOAP foundations
+
+**1. Which distinguishes well-formed XML from schema-valid XML?**
+
+- A. Well-formed XML always satisfies an XSD
+- B. Schema-valid XML satisfies the selected schema as well as XML syntax
+- C. Only schema-valid XML may use namespaces
+
+<details>
+<summary>Show answer</summary>
+
+**B. Schema-valid XML satisfies the selected schema as well as XML syntax**
+
+Well-formedness is syntax; schema validation additionally checks structure and constraints.
+
+</details>
+
+**2. What identifies an XML qualified name?**
+
+- A. Prefix alone
+- B. Java package and prefix
+- C. Namespace URI and local name
+
+<details>
+<summary>Show answer</summary>
+
+**C. Namespace URI and local name**
+
+Prefixes are aliases for namespace URIs.
+
+</details>
+
+**3. What does targetNamespace specify?**
+
+- A. The URL of the running service
+- B. The namespace of the schema components
+- C. The Java package
+
+<details>
+<summary>Show answer</summary>
+
+**B. The namespace of the schema components**
+
+It assigns a namespace to schema components, not an HTTP address.
+
+</details>
+
+**4. What does elementFormDefault="qualified" do in our XSD?**
+
+- A. Qualifies locally declared elements
+- B. Forces every attribute to use a prefix
+- C. Downloads the schema
+
+<details>
+<summary>Show answer</summary>
+
+**A. Qualifies locally declared elements**
+
+Local elements are namespace-qualified in the instance unless overridden.
+
+</details>
+
+**5. Why is accountNumber an xs:string rather than an integer?**
+
+- A. Strings cannot be validated
+- B. To preserve leading zeros and constrain the lexical format
+- C. Integers are not supported by SOAP
+
+<details>
+<summary>Show answer</summary>
+
+**B. To preserve leading zeros and constrain the lexical format**
+
+The account number is an identifier, not an arithmetic value.
+
+</details>
+
+**6. Which WSDL section defines abstract operations?**
+
+- A. types
+- B. binding
+- C. portType
+- D. service
+
+<details>
+<summary>Show answer</summary>
+
+**C. portType**
+
+portType declares operations and their messages.
+
+</details>
+
+**7. Which WSDL section specifies the concrete protocol and format?**
+
+- A. binding
+- B. types
+- C. message
+
+<details>
+<summary>Show answer</summary>
+
+**A. binding**
+
+The binding specifies SOAP transport, style and use.
+
+</details>
+
+**8. Which address invokes the banking operation?**
+
+- A. The namespace URI
+- B. The WSDL metadata URL
+- C. The soap:address endpoint URL
+
+<details>
+<summary>Show answer</summary>
+
+**C. The soap:address endpoint URL**
+
+WSDL retrieval and operation invocation are different requests.
+
+</details>
+
+**9. What does document/literal mean?**
+
+- A. A JSON payload in SOAP
+- B. A document-style XML payload using literal schema-defined XML
+- C. A Java serialized object
+
+<details>
+<summary>Show answer</summary>
+
+**B. A document-style XML payload using literal schema-defined XML**
+
+The body carries schema-defined XML elements rather than SOAP-encoded parameters.
+
+</details>
+
+**10. What are the primary parts of a SOAP envelope?**
+
+- A. Header and Body
+- B. WSDL and XSD
+- C. Servlet and filter
+
+<details>
+<summary>Show answer</summary>
+
+**A. Header and Body**
+
+Header is optional; Body is required. A fault can appear in Body.
+
+</details>
+
+**11. What is the correct way to validate the banking payload with xmllint?**
+
+- A. Validate the entire envelope against banking.xsd
+- B. Validate the extracted banking payload against banking.xsd
+- C. Use only --noout
+
+<details>
+<summary>Show answer</summary>
+
+**B. Validate the extracted banking payload against banking.xsd**
+
+The banking schema defines payload roots, not the SOAP envelope.
+
+</details>
+
+**12. What is the difference between SOAP and REST?**
+
+- A. Both are Java APIs
+- B. SOAP is a messaging protocol; REST is an architectural style
+- C. REST requires SOAP
+
+<details>
+<summary>Show answer</summary>
+
+**B. SOAP is a messaging protocol; REST is an architectural style**
+
+REST is not simply JSON and SOAP is not simply XML.
+
+</details>
+
+
+### B. JAX-WS and Metro
+
+**13. What is Metro?**
+
+- A. A JAX-WS implementation
+- B. An XML schema language
+- C. A Maven lifecycle phase
+
+<details>
+<summary>Show answer</summary>
+
+**A. A JAX-WS implementation**
+
+Metro implements Jakarta XML Web Services.
+
+</details>
+
+**14. What does wsimport generate from our contract?**
+
+- A. Only a database schema
+- B. JAXB DTOs, service endpoint interface and client service factory
+- C. Only SOAP envelopes
+
+<details>
+<summary>Show answer</summary>
+
+**B. JAXB DTOs, service endpoint interface and client service factory**
+
+It processes WSDL and referenced schemas.
+
+</details>
+
+**15. What does the generated BankingService class do in the consumer?**
+
+- A. Executes provider business logic locally
+- B. Creates the service and obtains a port proxy
+- C. Validates all input automatically
+
+<details>
+<summary>Show answer</summary>
+
+**B. Creates the service and obtains a port proxy**
+
+The factory obtains a client proxy implementing the generated SEI.
+
+</details>
+
+**16. What is the role of BindingProvider.ENDPOINT_ADDRESS_PROPERTY?**
+
+- A. Change the XML namespace
+- B. Override the target invocation URL
+- C. Rename generated classes
+
+<details>
+<summary>Show answer</summary>
+
+**B. Override the target invocation URL**
+
+It changes the endpoint used by subsequent calls on the proxy.
+
+</details>
+
+**17. Can a consumer initialize from a local WSDL while its provider is stopped?**
+
+- A. Yes, if required imports are also available locally
+- B. No, WSDL always requires the live server
+- C. Only with an embedded Tomcat
+
+<details>
+<summary>Show answer</summary>
+
+**A. Yes, if required imports are also available locally**
+
+Local metadata initialization is separate from network invocation.
+
+</details>
+
+**18. What does SchemaValidationFeature(true, false) mean in the Metro lab?**
+
+- A. Request validation on, response validation off
+- B. Both validation directions off
+- C. Enable authentication
+
+<details>
+<summary>Show answer</summary>
+
+**A. Request validation on, response validation off**
+
+Inbound validation is enabled; outbound is disabled.
+
+</details>
+
+**19. Which exception should be caught first?**
+
+- A. WebServiceException
+- B. SOAPFaultException
+- C. Exception
+
+<details>
+<summary>Show answer</summary>
+
+**B. SOAPFaultException**
+
+SOAPFaultException is more specific than WebServiceException.
+
+</details>
+
+**20. Why did direct JVM startup help the Metro lab?**
+
+- A. It removed the need for JAXB
+- B. It avoided the observed Maven exec:java classloader problem
+- C. It disabled schema validation
+
+<details>
+<summary>Show answer</summary>
+
+**B. It avoided the observed Maven exec:java classloader problem**
+
+The observed failure disappeared with an independent JVM; the exact internal mechanism was not proven.
+
+</details>
+
+
+### C. Original B5.1 architecture quiz
+
+**21. Is Spring-WS an implementation of JAX-WS?**
+
+- A. Yes
+- B. No, it provides a different programming model
+- C. Only when running inside Spring Boot
+
+<details>
+<summary>Show answer</summary>
+
+**B. No, it provides a different programming model**
+
+Spring-WS is a separate web-services framework.
+
+</details>
+
+**22. What does @PayloadRoot identify?**
+
+- A. The HTTP endpoint URL
+- B. The Java package name
+- C. The namespace and local name of the XML payload root
+
+<details>
+<summary>Show answer</summary>
+
+**C. The namespace and local name of the XML payload root**
+
+Spring-WS maps by payload QName.
+
+</details>
+
+**23. Which tool generates JAXB DTOs directly from XSD?**
+
+- A. XJC
+- B. wsimport
+- C. WebServiceTemplate
+
+<details>
+<summary>Show answer</summary>
+
+**A. XJC**
+
+XJC generates XML-binding classes from XML schemas.
+
+</details>
+
+**24. Can our existing JAX-WS consumer communicate with a Spring-WS provider?**
+
+- A. Yes, if the SOAP contract is compatible
+- B. No, both must use Metro
+- C. Only if they share the same Java classes
+
+<details>
+<summary>Show answer</summary>
+
+**A. Yes, if the SOAP contract is compatible**
+
+Wire compatibility matters, not implementation language or framework.
+
+</details>
+
+**25. Which abstraction is used for the Spring-WS consumer?**
+
+- A. BindingProvider
+- B. WebServiceTemplate
+- C. MessageDispatcherServlet
+
+<details>
+<summary>Show answer</summary>
+
+**B. WebServiceTemplate**
+
+WebServiceTemplate is the Spring-WS client abstraction.
+
+</details>
+
+
+### D. Original B5.3 XJC quiz
+
+**26. Does XJC need to execute every time a SOAP request arrives?**
+
+- A. Yes
+- B. No, it generates Java classes at build time
+- C. Only when validation is enabled
+
+<details>
+<summary>Show answer</summary>
+
+**B. No, it generates Java classes at build time**
+
+Runtime XML conversion uses JAXB.
+
+</details>
+
+**27. Why does XJC not generate BankingPortType?**
+
+- A. Our XSD is invalid
+- B. Our JAXB version is incorrect
+- C. XJC handles XML data structures, not WSDL service operations
+
+<details>
+<summary>Show answer</summary>
+
+**C. XJC handles XML data structures, not WSDL service operations**
+
+XJC handles schema binding, not service interface generation.
+
+</details>
+
+**28. Where is our generated package-level XML namespace configured?**
+
+- A. package-info.java
+- B. pom.xml
+- C. BankingSoapApplication.java
+
+<details>
+<summary>Show answer</summary>
+
+**A. package-info.java**
+
+The package-level @XmlSchema annotation holds namespace metadata.
+
+</details>
+
+**29. Does @XmlElement(required = true) automatically prevent every invalid Java value?**
+
+- A. Yes
+- B. No
+
+<details>
+<summary>Show answer</summary>
+
+**B. No**
+
+Binding metadata is not complete runtime constraint enforcement.
+
+</details>
+
+
+### E. Original B5.10 final assessment
+
+**30. Which WSDL section defines abstract service operations?**
+
+- A. types
+- B. binding
+- C. portType
+- D. service
+
+<details>
+<summary>Show answer</summary>
+
+**C. portType**
+
+portType defines abstract operations and input/output messages.
+
+</details>
+
+**31. Two XML elements have different prefixes but identical namespace URIs and local names. Are their qualified names equivalent?**
+
+- A. Yes
+- B. No
+- C. Only when they use the same Java package
+
+<details>
+<summary>Show answer</summary>
+
+**A. Yes**
+
+Identity depends on namespace URI and local name.
+
+</details>
+
+**32. What is the primary difference between XJC and wsimport?**
+
+- A. XJC generates SOAP envelopes at runtime
+- B. wsimport processes WSDL and generates service artifacts, while XJC generates XML-binding classes from XSD
+- C. XJC replaces JAXB runtime
+
+<details>
+<summary>Show answer</summary>
+
+**B. wsimport processes WSDL and generates service artifacts, while XJC generates XML-binding classes from XSD**
+
+wsimport adds WSDL-related artifacts to schema binding.
+
+</details>
+
+**33. Which component first receives SOAP HTTP requests in our Spring-WS provider (after Tomcat routing)?**
+
+- A. BankingEndpoint
+- B. Jaxb2Marshaller
+- C. MessageDispatcherServlet
+- D. WebServiceTemplate
+
+<details>
+<summary>Show answer</summary>
+
+**C. MessageDispatcherServlet**
+
+Tomcat routes to the SOAP servlet, which delegates processing.
+
+</details>
+
+**34. Which component validates the incoming XML payload in our Spring-WS application?**
+
+- A. PayloadValidatingInterceptor
+- B. ObjectFactory
+- C. SoapActionCallback
+- D. XJC
+
+<details>
+<summary>Show answer</summary>
+
+**A. PayloadValidatingInterceptor**
+
+The interceptor validates before business execution.
+
+</details>
+
+**35. Why did banking.wsdl and banking.xsd cause a startup failure?**
+
+- A. WSDL cannot import XSD
+- B. Both resources generated a Spring bean named banking
+- C. The XML namespace was invalid
+
+<details>
+<summary>Show answer</summary>
+
+**B. Both resources generated a Spring bean named banking**
+
+Auto-registration derived identical bean names.
+
+</details>
+
+**36. Can a Spring-WS consumer invoke a JAX-WS provider?**
+
+- A. No
+- B. Only if both use the same Java package
+- C. Yes, provided their wire contracts are compatible
+
+<details>
+<summary>Show answer</summary>
+
+**C. Yes, provided their wire contracts are compatible**
+
+All four combinations were verified in the lab.
+
+</details>
+
+**37. Does schema validation guarantee that the caller is authorized to access an account?**
+
+- A. Yes
+- B. No
+
+<details>
+<summary>Show answer</summary>
+
+**B. No**
+
+Authorization is independent of schema validation.
+
+</details>
+
+**38. What does an HTTP 500 containing a SOAP Client Fault indicate in our experiment?**
+
+- A. The server necessarily crashed
+- B. The request failed validation and needs correction
+- C. The request should always be retried
+
+<details>
+<summary>Show answer</summary>
+
+**B. The request failed validation and needs correction**
+
+Inspect the SOAP fault rather than treating every HTTP 500 alike.
+
+</details>
+
+**39. Does our Spring-WS consumer require the WSDL file at runtime?**
+
+- A. Yes, always
+- B. No, our configured consumer already knows the endpoint, data binding and SOAPAction
+- C. Only when invoking Metro
+
+<details>
+<summary>Show answer</summary>
+
+**B. No, our configured consumer already knows the endpoint, data binding and SOAPAction**
+
+The client can use explicit invocation details and JAXB classes.
+
+</details>
+
+
+### F. Additional troubleshooting and enterprise scenarios
+
+**40. A SOAP application returns 200 for ABC101 even though the XSD requires six digits. What should you investigate first?**
+
+- A. Tomcat thread count
+- B. Whether runtime XSD validation is enabled
+- C. Whether the response prefix is ns2
+
+<details>
+<summary>Show answer</summary>
+
+**B. Whether runtime XSD validation is enabled**
+
+Generated classes and published schemas do not automatically enforce constraints.
+
+</details>
+
+**41. Where does a servlet filter execute relative to the SOAP endpoint interceptor?**
+
+- A. Inside the generated JAXB setter
+- B. At the HTTP servlet layer, outside SOAP endpoint processing
+- C. Only on the consumer
+
+<details>
+<summary>Show answer</summary>
+
+**B. At the HTTP servlet layer, outside SOAP endpoint processing**
+
+Filters operate at servlet level; endpoint interceptors act in the SOAP framework.
+
+</details>
+
+**42. How can a Spring Boot client avoid starting Tomcat?**
+
+- A. Set spring.main.web-application-type=none
+- B. Change server.port to 0
+- C. Remove the XML namespace
+
+<details>
+<summary>Show answer</summary>
+
+**A. Set spring.main.web-application-type=none**
+
+Non-web application type disables web server startup.
+
+</details>
+
+**43. What does Jaxb2Marshaller.setContextPath refer to in our example?**
+
+- A. HTTP context root
+- B. Java package holding JAXB classes
+- C. XML namespace URI
+
+<details>
+<summary>Show answer</summary>
+
+**B. Java package holding JAXB classes**
+
+The JAXB context path identifies binding classes.
+
+</details>
+
+**44. Why did we set both marshaller and unmarshaller on WebServiceTemplate?**
+
+- A. To generate WSDL twice
+- B. To convert Java request to XML and XML response back to Java
+- C. To enable TLS
+
+<details>
+<summary>Show answer</summary>
+
+**B. To convert Java request to XML and XML response back to Java**
+
+Both binding directions are needed.
+
+</details>
+
+**45. What does SoapActionCallback do?**
+
+- A. Sets the outgoing SOAPAction
+- B. Validates XML against XSD
+- C. Creates a Tomcat servlet
+
+<details>
+<summary>Show answer</summary>
+
+**A. Sets the outgoing SOAPAction**
+
+It customizes the outbound SOAP message action.
+
+</details>
+
+**46. Why does the missing src/main/xjb message not fail our build?**
+
+- A. External binding files are optional in this lab
+- B. Maven ignores all errors
+- C. The XSD is generated from Java instead
+
+<details>
+<summary>Show answer</summary>
+
+**A. External binding files are optional in this lab**
+
+No external binding customization is required.
+
+</details>
+
+**47. Why clean the Maven target directory after renaming the WSDL?**
+
+- A. To delete source contracts
+- B. To remove stale copied resources that may cause duplicate beans
+- C. To change the XML namespace
+
+<details>
+<summary>Show answer</summary>
+
+**B. To remove stale copied resources that may cause duplicate beans**
+
+A resource rename need not remove the previous copied file.
+
+</details>
+
+**48. Why not enable allow-bean-definition-overriding to fix our collision?**
+
+- A. It always disables Tomcat
+- B. One definition may replace the other; both are needed
+- C. It invalidates every SOAP request
+
+<details>
+<summary>Show answer</summary>
+
+**B. One definition may replace the other; both are needed**
+
+Fix the conflicting names rather than hiding the problem.
+
+</details>
+
+**49. The client prints SOAP Fault received and Maven prints BUILD SUCCESS. Why?**
+
+- A. The SOAP request succeeded
+- B. The caught exception did not cause a nonzero process exit
+- C. The provider ignored the request
+
+<details>
+<summary>Show answer</summary>
+
+**B. The caught exception did not cause a nonzero process exit**
+
+A successful process exit is not the same as a successful business operation.
+
+</details>
+
+**50. A schema-valid account is requested by an unauthorized caller. Which control is missing?**
+
+- A. XJC
+- B. Authorization
+- C. A namespace prefix
+
+<details>
+<summary>Show answer</summary>
+
+**B. Authorization**
+
+Check whether the caller may access the specific account.
+
+</details>
+
+**51. Does runtime XSD validation alone prevent XXE?**
+
+- A. Yes
+- B. No
+
+<details>
+<summary>Show answer</summary>
+
+**B. No**
+
+XML parser hardening must be addressed separately.
+
+</details>
+
+**52. A network read timeout occurs after submitting a payment. Should the client blindly retry?**
+
+- A. Yes, always
+- B. No; consider unknown execution outcome, idempotency and bounded retry policy
+- C. Only if the SOAPAction is empty
+
+<details>
+<summary>Show answer</summary>
+
+**B. No; consider unknown execution outcome, idempotency and bounded retry policy**
+
+The request may have executed even if its response was lost.
+
+</details>
+
+**53. Which artifacts normally belong in Git?**
+
+- A. Source, contract files and build configuration
+- B. target/ and local classpath.txt only
+- C. Production credentials and raw logs
+
+<details>
+<summary>Show answer</summary>
+
+**A. Source, contract files and build configuration**
+
+Keep reproducible source and contracts, not generated output or secrets.
+
+</details>
+
+**54. What is the best regression test after introducing schema validation?**
+
+- A. Only test invalid data
+- B. Only test application startup
+- C. Test invalid rejection and valid success
+
+<details>
+<summary>Show answer</summary>
+
+**C. Test invalid rejection and valid success**
+
+Security fixes should preserve legitimate behavior.
+
+</details>
+
+**55. The WSDL GET returns 200. Does that establish that the business operation works?**
+
+- A. Yes
+- B. No, also invoke the SOAP operation
+
+<details>
+<summary>Show answer</summary>
+
+**B. No, also invoke the SOAP operation**
+
+Contract publication is different from execution and runtime binding.
+
+</details>
+
+**56. What does the first request initializing MessageDispatcherServlet demonstrate?**
+
+- A. Lazy servlet initialization in the current configuration
+- B. XJC compilation at runtime
+- C. A failed Spring context
+
+<details>
+<summary>Show answer</summary>
+
+**A. Lazy servlet initialization in the current configuration**
+
+The servlet was initialized on demand in the observed logs.
+
+</details>
+
+**57. Which information should be considered when sanitizing SOAP Faults?**
+
+- A. Only HTTP status
+- B. Sensitive values, internal details and what the consumer needs to correct the error
+- C. The choice of Java package only
+
+<details>
+<summary>Show answer</summary>
+
+**B. Sensitive values, internal details and what the consumer needs to correct the error**
+
+Expose enough useful information without unnecessary sensitive data.
+
+</details>
+
+
+**Total: 57 MCQs.**
+
+### G. Interview-style revision (short answer)
+
+1. **Explain contract-first SOAP development end to end.** Start from XSD and WSDL, generate Java artifacts, implement provider logic, configure transport and validation, generate/configure consumer independently, test wire compatibility and fault behavior.
+2. **Explain global and local schema elements.** Global declarations are direct children of `xs:schema`; local declarations occur within types. Global elements in the target namespace are qualified; the form setting controls local elements.
+3. **Explain how a Spring-WS request reaches a Java method.** Tomcat routes the URL to the SOAP servlet, message dispatcher selects an endpoint by payload QName, interceptors validate, adapter unmarshals and invokes the endpoint, response is marshalled to SOAP XML.
+4. **How would you migrate an existing JAX-WS provider to Spring-WS?** Inventory contract, security and behavioral requirements; preserve schema and WSDL semantics; implement compatible endpoints; test old consumers, SOAPActions, faults and regressions; manage endpoint routing and rollout. The lab proves a single compatible operation, not a complete production migration.
+5. **Why are the four projects independent?** The shared dependency is the wire contract, not provider Java code. Each application generates its own bindings and configures its own framework.
+6. **Which aspects of our validation fix require further security review?** Parser hardening, authorization, fault sanitization, sensitive logs, request limits and regression coverage.
+7. **Differentiate filters, interceptors and endpoint logic.** Filters handle servlet-level HTTP processing; interceptors handle mapped SOAP messages; endpoint logic implements the business operation.
+8. **What would you configure before deploying a SOAP client to production?** TLS, authentication, connection/read timeouts, classified errors, bounded retry and idempotency where needed, observability, contract versioning and secure XML processing.
+
+## 24. What remains after the basic track
+
+Intermediate: SOAP 1.1 vs 1.2, custom business faults, SOAP headers, JAX-WS handlers and Spring-WS interceptors, JAXB customization, timeouts/retries, XXE prevention, automated tests and contract versioning. Advanced: WS-Security, XML signatures/encryption, WS-Addressing, MTOM attachments, advanced enterprise migration and security integration. These have not been implemented in the basic lab.
+
+## Additional references
+
+- [Spring Web Services reference documentation](https://docs.spring.io/spring-ws/reference/)
+- [Spring Boot reference documentation](https://docs.spring.io/spring-boot/reference/)
+- [MojoHaus JAXB Maven plugin](https://www.mojohaus.org/jaxb2-maven-plugin/)
+- [Eclipse JAXB implementation](https://eclipse-ee4j.github.io/jaxb-ri/)
+- [Maven lifecycle](https://maven.apache.org/guides/introduction/introduction-to-the-lifecycle.html)
+- [MITRE CWE](https://cwe.mitre.org/)
+
+The reference records successful local experiments. It is not a production security certification or a claim that the pinned versions are current or free from vulnerabilities. Reassess dependency versions and configuration for real deployments.
